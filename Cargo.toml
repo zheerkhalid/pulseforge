@@ -1,6 +1,6 @@
 [package]
 name = "pulseforge"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "A clear, thorough hardware and system monitor for Windows that needs no kernel driver"
 authors = ["Zheer Khalid (https://zheer.dev)"]
