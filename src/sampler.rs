@@ -81,6 +81,8 @@ pub struct Shared {
     pub log_error: Option<String>,
     /// Rows written to the CSV log since the program started.
     pub log_rows: u64,
+    /// Something the user should be told once.
+    pub notice: Option<String>,
 }
 
 impl Shared {
@@ -99,6 +101,7 @@ impl Shared {
             log_file: None,
             log_error: None,
             log_rows: 0,
+            notice: None,
         }
     }
 }
@@ -164,7 +167,9 @@ impl Monitor {
         if source == Source::Real {
             // What the alerts reported in earlier runs.
             if let Ok(mut s) = shared.lock() {
-                s.events = alerts::load_history(&history_path()).into();
+                let (events, notice) = alerts::load_history_checked(&history_path());
+                s.events = events.into();
+                s.notice = notice;
             }
         }
         if source == Source::Demo {
@@ -623,7 +628,9 @@ pub fn record(history: &mut History, t: f64, sample: &Sample, inventory: &Invent
         history.push(&keys::net_tx(&n.name), t, n.tx_bps as f32);
     }
     if let Some(b) = &sample.battery {
-        history.push(keys::BATTERY_PCT, t, b.percent);
+        if !b.charge_unknown {
+            history.push(keys::BATTERY_PCT, t, b.percent);
+        }
         history.push_opt(
             keys::BATTERY_RATE_W,
             t,
@@ -655,6 +662,7 @@ pub fn tray_text(sample: &Sample, value: TrayValue, fahrenheit: bool) -> (String
         TrayValue::Battery => sample
             .battery
             .as_ref()
+            .filter(|b| !b.charge_unknown)
             .map(|b| whole(b.percent))
             .unwrap_or_default(),
         TrayValue::None => String::new(),
@@ -677,7 +685,7 @@ pub fn tray_text(sample: &Sample, value: TrayValue, fahrenheit: bool) -> (String
         }
     }
     if let Some(b) = &sample.battery {
-        tip.push_str(&format!("\nBattery {}", util::fmt_pct(b.percent)));
+        tip.push_str(&format!("\nBattery {}", b.charge_text()));
     }
     (icon, tip)
 }

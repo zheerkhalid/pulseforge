@@ -912,7 +912,9 @@ impl App {
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
                     let body = Rect::from_min_size(rect.min + vec2(1.0, 8.0), vec2(96.0, 46.0));
-                    let level_color = if b.percent < 15.0 {
+                    let level_color = if b.charge_unknown {
+                        p.faint
+                    } else if b.percent < 15.0 {
                         p.danger
                     } else if b.percent < 30.0 {
                         p.warn
@@ -943,7 +945,7 @@ impl App {
                     ui.painter().text(
                         pos2(body.right() + 24.0, rect.top() + 4.0),
                         Align2::LEFT_TOP,
-                        util::fmt_pct(b.percent),
+                        b.charge_text(),
                         semibold(34.0),
                         p.text,
                     );

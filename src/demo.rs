@@ -1029,6 +1029,7 @@ fn processes(
                 },
                 threads: spec.threads,
                 handles: spec.threads * 23 + (hash(500, i as i64) * 400.0) as u32,
+                created: 0,
                 running_s: if spec.system {
                     (UPTIME_AT_START_S + t).max(30.0) as u64
                 } else {
@@ -1342,6 +1343,7 @@ impl DemoSource {
             full_mwh: Some(BATTERY_FULL_MWH),
             remaining_mwh: Some(remaining),
             percent: percent as f32,
+            charge_unknown: false,
             state,
             ac_online,
             rate_mw: Some(rate_mw),

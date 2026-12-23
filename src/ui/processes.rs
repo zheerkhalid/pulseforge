@@ -274,7 +274,7 @@ impl App {
                     "This row stands for {selected_count} processes. Untick \"Group by name\" to end one of them."
                 ));
             } else if resp.clicked() {
-                end = selected.map(|q| (q.pid, q.name.clone()));
+                end = selected.map(|q| (q.pid, q.created, q.name.clone()));
             }
             ui.add_space(6.0);
             let search = egui::TextEdit::singleline(&mut self.st.process_search)
@@ -303,7 +303,11 @@ impl App {
                 .iter()
                 .find(|x| x.pid == q.parent_pid && q.parent_pid != 0)
                 .map(|x| x.name.as_str());
-            detail_facts(q, selected_count, parent)
+            let mut q = q.clone();
+            if q.user.is_empty() && selected_count == 1 && !self.demo {
+                q.user = self.user_of(ui.ctx(), &q);
+            }
+            detail_facts(&q, selected_count, parent)
         });
 
         Frame::new()
@@ -427,10 +431,36 @@ impl App {
             });
     }
 
+    /// The account the selected process runs under; empty until Windows has
+    /// answered (it may have to ask another computer, so not on this thread).
+    fn user_of(&self, ctx: &egui::Context, q: &ProcessSample) -> String {
+        let (pid, created) = (q.pid, q.created);
+        let Ok(mut known) = self.st.process_user.lock() else {
+            return String::new();
+        };
+        if (known.0, known.1) == (pid, created) {
+            return known.2.clone().unwrap_or_default();
+        }
+        *known = (pid, created, None);
+        let (shared, ctx) = (self.st.process_user.clone(), ctx.clone());
+        let _ = std::thread::Builder::new()
+            .name("pulseforge-user".into())
+            .spawn(move || {
+                let user = crate::collect::process::user_of(pid, created);
+                if let Ok(mut known) = shared.lock() {
+                    if (known.0, known.1) == (pid, created) {
+                        known.2 = user;
+                    }
+                }
+                ctx.request_repaint();
+            });
+        String::new()
+    }
+
     /// The confirmation before a task is ended. Nothing happens to any
     /// process unless the red button in this dialog is clicked.
     pub(super) fn end_task_dialog(&mut self, ctx: &egui::Context) {
-        let Some((pid, name)) = self.st.end_task.clone() else {
+        let Some((pid, created, name)) = self.st.end_task.clone() else {
             return;
         };
         let p = pal_ctx(ctx);
@@ -497,7 +527,7 @@ impl App {
                 self.toast("Demo mode: nothing was ended.", false);
             } else {
                 // The only place a process is ever ended: after the confirmed click.
-                match crate::collect::process::end_task(pid) {
+                match crate::collect::process::end_task(pid, created) {
                     Ok(()) => {
                         self.st.process_selected = None;
                         self.toast(format!("Ended {name} (process {pid})."), false);

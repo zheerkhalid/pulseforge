@@ -72,7 +72,12 @@ pub fn row(sample: &Sample, slow: &Slow) -> String {
         opt(disk_temp.map(f64::from), 1),
         format!("{rx:.0}"),
         format!("{tx:.0}"),
-        opt(battery.map(|b| f64::from(b.percent)), 1),
+        opt(
+            battery
+                .filter(|b| !b.charge_unknown)
+                .map(|b| f64::from(b.percent)),
+            1,
+        ),
         opt(
             battery
                 .and_then(|b| b.rate_mw)
@@ -182,6 +187,10 @@ impl Logger {
             }
         }
         let name = file_name(sample.time);
+        // Windows lets an open file be deleted: rows would go nowhere.
+        if self.file.is_some() && !self.dir.join(&name).exists() {
+            self.file = None;
+        }
         if self.file.as_ref().map(|(n, _)| n != &name).unwrap_or(true) {
             std::fs::create_dir_all(&self.dir)
                 .map_err(|e| format!("Could not create the log folder: {e}"))?;
@@ -200,8 +209,11 @@ impl Logger {
             self.file = Some((name, file));
         }
         if let Some((_, file)) = &mut self.file {
-            writeln!(file, "{}", row(sample, slow))
-                .map_err(|e| format!("Could not write to the log file: {e}"))?;
+            if let Err(e) = writeln!(file, "{}", row(sample, slow)) {
+                // Open it afresh next time: the drive may have been unplugged.
+                self.file = None;
+                return Err(format!("Could not write to the log file: {e}"));
+            }
         }
         self.last = Some(sample.time);
         Ok(true)
@@ -291,6 +303,28 @@ mod tests {
         assert!(lines[1..]
             .iter()
             .all(|l| l.split(',').count() == COLUMNS.len()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_log_file_is_started_again() {
+        let dir =
+            std::env::temp_dir().join(format!("pulseforge-csv-gone-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut logger = Logger::new(&dir, 1);
+        let mut s = Sample {
+            time: 1_800_014_400,
+            ..Default::default()
+        };
+        assert!(logger.log(&s, &Slow::default()).unwrap());
+        let path = logger.current_file().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.time += 1;
+        assert!(logger.log(&s, &Slow::default()).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(text.lines().next(), Some(header().as_str()));
+        drop(logger);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

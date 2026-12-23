@@ -30,8 +30,11 @@ pub fn is_demo() -> bool {
     DEMO.load(Ordering::SeqCst)
 }
 
-/// `%LOCALAPPDATA%\PulseForge`.
+/// `%LOCALAPPDATA%\PulseForge`, or the folder named by `PULSEFORGE_DATA`.
 pub fn app_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PULSEFORGE_DATA").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)

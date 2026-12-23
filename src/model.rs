@@ -433,6 +433,9 @@ pub struct BatteryInfo {
     pub full_mwh: Option<u32>,
     pub remaining_mwh: Option<u32>,
     pub percent: f32,
+    /// True when neither the battery nor Windows knows the charge
+    /// (`percent` is 0 then and means nothing).
+    pub charge_unknown: bool,
     pub state: BatteryState,
     pub ac_online: bool,
     /// Positive while charging, negative while discharging.
@@ -616,6 +619,10 @@ pub struct ProcessSample {
     pub handles: u32,
     /// Seconds since the process started.
     pub running_s: u64,
+    /// When it started, in the system's own units; 0 when unknown. Together
+    /// with the id this names one process for good: ids are used again.
+    #[serde(skip)]
+    pub created: u64,
     pub user: String,
 }
 
@@ -658,6 +665,17 @@ pub struct Sample {
     pub battery: Option<BatteryInfo>,
     pub sensors: Vec<SensorReading>,
     pub processes: Vec<ProcessSample>,
+}
+
+impl BatteryInfo {
+    /// The charge in words: "64%" or "Unknown".
+    pub fn charge_text(&self) -> String {
+        if self.charge_unknown {
+            "Unknown".to_string()
+        } else {
+            crate::util::fmt_pct(self.percent)
+        }
+    }
 }
 
 impl Sample {

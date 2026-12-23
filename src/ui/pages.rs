@@ -14,7 +14,7 @@ use eframe::egui::{
     CornerRadius, FontId, Layout, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
     UiBuilder,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Space between cards.
 pub(super) const GAP: f32 = 12.0;
@@ -41,8 +41,12 @@ pub struct PageState {
     pub process_selected: Option<u32>,
     /// Put the keyboard into the process search box on the next frame (Ctrl+F).
     pub focus_search: bool,
-    /// The process the "End task" confirmation is open for: id and name.
-    pub end_task: Option<(u32, String)>,
+    /// The process the "End task" confirmation is open for: id, start time
+    /// and name.
+    pub end_task: Option<(u32, u64, String)>,
+    /// The account of the selected process: id, start time and the name once
+    /// Windows has answered.
+    pub process_user: Arc<Mutex<(u32, u64, Option<String>)>>,
 
     pub sensor_filter: Option<SensorKind>,
 
@@ -73,6 +77,7 @@ impl Default for PageState {
             process_selected: None,
             focus_search: false,
             end_task: None,
+            process_user: Arc::default(),
             sensor_filter: None,
             export_open: false,
             export_format: Format::Html,
@@ -105,10 +110,10 @@ impl App {
                 )
                 .into_iter()
                 .find(|q| q.user != "SYSTEM" && q.pid > 4)
-                .map(|q| (q.pid, q.name.clone()));
-                if let Some((pid, name)) = pick {
+                .map(|q| (q.pid, q.created, q.name.clone()));
+                if let Some((pid, created, name)) = pick {
                     self.st.process_selected = Some(pid);
-                    self.st.end_task = Some((pid, name));
+                    self.st.end_task = Some((pid, created, name));
                 }
             }
             "processes-grouped" | "processes-details" => {

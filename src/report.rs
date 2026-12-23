@@ -116,8 +116,15 @@ fn mask_extra(extra: &mut Extra, names: &[String]) {
 /// a volume may be named after its owner).
 fn scrub(text: &mut String, names: &[String]) {
     for name in names {
-        if text.contains(name.as_str()) {
-            *text = text.replace(name.as_str(), &hide(name));
+        // Whatever the case: "ANNA-PC" and "Anna's phone" name the same person.
+        // ASCII lower case keeps every byte position.
+        let needle = name.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(at) = text[from..].to_ascii_lowercase().find(&needle) {
+            let hidden = hide(name);
+            let start = from + at;
+            text.replace_range(start..start + needle.len(), &hidden);
+            from = start + hidden.len();
         }
     }
 }
@@ -337,11 +344,7 @@ fn drive_title(drive: &DriveInfo) -> String {
 }
 
 fn battery_line(battery: &BatteryInfo) -> String {
-    format!(
-        "{} \u{b7} {}",
-        fmt_pct(battery.percent),
-        battery.state.label()
-    )
+    format!("{} \u{b7} {}", battery.charge_text(), battery.state.label())
 }
 
 fn tiles(inventory: &Inventory, slow: &Slow, sample: &Sample) -> Vec<Tile> {
@@ -996,9 +999,9 @@ fn battery_section(sample: &Sample, fahrenheit: bool) -> Section {
             p.cell(
                 "Charge",
                 Cell {
-                    text: fmt_pct(b.percent),
+                    text: b.charge_text(),
                     badge: None,
-                    bar: Some(b.percent),
+                    bar: (!b.charge_unknown).then_some(b.percent),
                 },
             );
             p.add("State", b.state.label());
@@ -1943,6 +1946,15 @@ mod tests {
             fahrenheit,
         };
         render(&data, format, mask)
+    }
+
+    #[test]
+    fn names_are_removed_in_any_case() {
+        let names = vec!["Anna".to_string(), String::from("DESK-77")];
+        let mut text = "anna\u{e9} and ANNA on desk-77".to_string();
+        scrub(&mut text, &names);
+        let gone = hide("x");
+        assert_eq!(text, format!("{gone}\u{e9} and {gone} on {gone}"));
     }
 
     #[test]

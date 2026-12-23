@@ -182,10 +182,24 @@ pub const EVENTS_KEPT: usize = 200;
 /// file is simply an empty history; only the newest [`EVENTS_KEPT`] events
 /// are returned, oldest first.
 pub fn load_history(path: &std::path::Path) -> Vec<AlertEvent> {
-    let mut events: Vec<AlertEvent> = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    trim_history(load_file(path).0)
+}
+
+/// Like [`load_history`], for the start of the program: a damaged file is
+/// put aside, and the second value says so in words.
+pub fn load_history_checked(path: &std::path::Path) -> (Vec<AlertEvent>, Option<String>) {
+    let (events, note) = load_file(path);
+    (trim_history(events), note)
+}
+
+fn load_file(path: &std::path::Path) -> (Vec<AlertEvent>, Option<String>) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Default::default();
+    };
+    crate::store::load_checked(dir, &name.to_string_lossy(), "The alert history")
+}
+
+fn trim_history(mut events: Vec<AlertEvent>) -> Vec<AlertEvent> {
     events.retain(|e| e.value.is_finite() && e.threshold.is_finite());
     let extra = events.len().saturating_sub(EVENTS_KEPT);
     events.drain(..extra);
@@ -201,17 +215,12 @@ pub fn save_history<'a>(
     let skip = events.len().saturating_sub(EVENTS_KEPT);
     let kept: Vec<&AlertEvent> = events.skip(skip).collect();
     if kept.is_empty() {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Could not clear the alert history: {e}")),
-        };
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        return crate::store::remove(path)
+            .map_err(|e| format!("Could not clear the alert history: {e}"));
     }
     let json = serde_json::to_string(&kept).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| format!("Could not save the alert history: {e}"))
+    crate::store::save_path(path, json.as_bytes())
+        .map_err(|e| format!("Could not save the alert history: {e}"))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -220,7 +229,13 @@ struct State {
     since: Option<f64>,
     active: bool,
     value: f32,
+    /// Since when the reading has been missing.
+    missing: Option<f64>,
 }
+
+/// How long an active alert is remembered while its reading is missing. A
+/// drive that does not answer one query must not raise its alert anew.
+const REMEMBER_S: f64 = 600.0;
 
 /// Remembers which alerts are pending and active.
 #[derive(Debug, Default)]
@@ -228,11 +243,19 @@ pub struct Engine {
     states: HashMap<(Metric, String), State>,
 }
 
-fn margin(metric: Metric) -> f32 {
-    if metric.is_temperature() {
+/// True when a reading is back past the threshold by the margin. A limit at
+/// the very end of the scale (a drive health of 99 %, a usage of 1 %) has no
+/// room for the margin: there the end of the scale is enough.
+fn is_cleared(rule: &AlertRule, value: f32) -> bool {
+    let margin = if rule.metric.is_temperature() {
         3.0
     } else {
         2.0
+    };
+    if rule.metric.below() {
+        value >= (rule.threshold + margin).min(100.0)
+    } else {
+        value <= (rule.threshold - margin).max(0.0)
     }
 }
 
@@ -300,18 +323,14 @@ impl Engine {
             };
             let state = self.states.entry(key).or_default();
             state.value = reading.value;
+            state.missing = None;
             let below = rule.metric.below();
             let past = if below {
                 reading.value < rule.threshold
             } else {
                 reading.value > rule.threshold
             };
-            let m = margin(rule.metric);
-            let cleared = if below {
-                reading.value >= rule.threshold + m
-            } else {
-                reading.value <= rule.threshold - m
-            };
+            let cleared = is_cleared(rule, reading.value);
             let mut event = None;
             if past {
                 let since = *state.since.get_or_insert(t);
@@ -348,11 +367,21 @@ impl Engine {
                 });
             }
         }
-        // Subjects that disappeared (a drive unplugged) clear without an event.
-        self.states.retain(|(metric, subject), _| {
-            readings
+        // Subjects that disappeared (a drive unplugged) clear without an
+        // event. An active one is remembered for a while in case only this
+        // reading failed; the battery is really done when it is plugged in.
+        self.states.retain(|(metric, subject), state| {
+            if readings
                 .iter()
                 .any(|r| r.metric == *metric && r.subject == *subject)
+            {
+                return true;
+            }
+            let since = *state.missing.get_or_insert(t);
+            state.active
+                && *metric != Metric::BatteryLevel
+                && t - since < REMEMBER_S
+                && rules.iter().any(|r| r.metric == *metric && r.enabled)
         });
         events
     }
@@ -362,7 +391,7 @@ impl Engine {
         let mut out: Vec<_> = self
             .states
             .iter()
-            .filter(|(_, s)| s.active)
+            .filter(|(_, s)| s.active && s.missing.is_none())
             .map(|((m, subject), s)| (*m, subject.clone(), s.value))
             .collect();
         out.sort_by(|a, b| {
@@ -411,7 +440,7 @@ pub fn readings(sample: &Sample, slow: &Slow) -> Vec<Reading> {
         }
     }
     if let Some(b) = &sample.battery {
-        if !b.ac_online {
+        if !b.ac_online && !b.charge_unknown {
             add(Metric::BatteryLevel, "", b.percent);
         }
         if let Some(w) = b.wear_pct {
@@ -520,6 +549,64 @@ mod tests {
         let ev = e.evaluate(&rules, &r[..2], 1.0, 1);
         assert!(ev.is_empty());
         assert_eq!(e.active().len(), 1);
+    }
+
+    #[test]
+    fn a_limit_at_the_end_of_the_scale_can_clear() {
+        let health = |value| {
+            vec![Reading {
+                metric: Metric::DiskHealth,
+                subject: "Drive 0".into(),
+                value,
+            }]
+        };
+        let rules = [rule(Metric::DiskHealth, 99.0, 0)];
+        let mut e = Engine::new();
+        assert_eq!(e.evaluate(&rules, &health(98.0), 0.0, 0).len(), 1);
+        let ev = e.evaluate(&rules, &health(100.0), 1.0, 1);
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].raised);
+        let usage = |value| {
+            vec![Reading {
+                metric: Metric::CpuUsage,
+                subject: String::new(),
+                value,
+            }]
+        };
+        let rules = [rule(Metric::CpuUsage, 1.0, 0)];
+        assert_eq!(e.evaluate(&rules, &usage(5.0), 2.0, 2).len(), 1);
+        assert_eq!(e.evaluate(&rules, &usage(0.0), 3.0, 3).len(), 1);
+        assert!(e.active().is_empty());
+    }
+
+    #[test]
+    fn a_reading_that_fails_once_does_not_raise_the_alert_again() {
+        let rules = [rule(Metric::CpuTemp, 90.0, 0)];
+        let mut e = Engine::new();
+        assert_eq!(e.evaluate(&rules, &cpu(95.0), 0.0, 0).len(), 1);
+        // Missing: not shown as active, and no second notification later.
+        assert!(e.evaluate(&rules, &[], 60.0, 60).is_empty());
+        assert!(e.active().is_empty());
+        assert!(e.evaluate(&rules, &cpu(95.0), 120.0, 120).is_empty());
+        assert_eq!(e.active().len(), 1);
+        // Gone for good: forgotten, so it may fire again.
+        assert!(e.evaluate(&rules, &[], 130.0, 130).is_empty());
+        assert!(e.evaluate(&rules, &[], 130.0 + REMEMBER_S, 730).is_empty());
+        assert_eq!(e.evaluate(&rules, &cpu(95.0), 800.0, 800).len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_charge_is_not_an_empty_battery() {
+        let sample = Sample {
+            battery: Some(BatteryInfo {
+                charge_unknown: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(readings(&sample, &Slow::default())
+            .iter()
+            .all(|r| r.metric != Metric::BatteryLevel));
     }
 
     #[test]

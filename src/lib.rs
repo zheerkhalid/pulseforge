@@ -12,6 +12,7 @@ pub mod report;
 pub mod sampler;
 pub mod selftest;
 pub mod settings;
+pub mod store;
 pub mod sys;
 pub mod tray;
 pub mod ui;

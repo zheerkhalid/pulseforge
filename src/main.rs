@@ -8,7 +8,8 @@ use std::path::PathBuf;
 const USAGE: &str = "PulseForge
 
   PulseForge.exe                      open the program
-  PulseForge.exe --tray               start hidden in the notification area
+  PulseForge.exe --tray               start hidden in the notification area (unless that is
+                                      switched off in Settings)
   PulseForge.exe --demo               show invented hardware and readings; nothing on this PC
                                       is read or changed
   PulseForge.exe --screenshot <png>   render the window to a PNG and exit

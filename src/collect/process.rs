@@ -337,6 +337,8 @@ impl ProcessSampler {
                 threads: raw.threads,
                 handles: raw.handles,
                 running_s,
+                created: raw.create_time,
+                // Looked up for the selected process only: see `user_of`.
                 user: String::new(),
             });
         });
@@ -363,15 +365,67 @@ pub(crate) fn working_set_of(image: &str, buf: &mut Vec<u64>) -> Option<u64> {
     found
 }
 
-/// The image name of a running process, `None` when there is no such process.
-fn name_of(pid: u32) -> Option<String> {
+/// The account a process runs under, `None` when Windows does not tell
+/// (processes of other users need administrator rights). `created` guards
+/// against an id that was given to another process in the meantime.
+pub fn user_of(pid: u32, created: u64) -> Option<String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        GetTokenInformation, LookupAccountSidW, TokenUser, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+    if name_of(pid)?.1 != created {
+        return None;
+    }
+    // SAFETY: both handles are owned by guards; the buffer is 8-byte aligned,
+    // its true size is passed, and the SID in it is used while it is alive.
+    unsafe {
+        let process =
+            ProcessHandle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        let mut token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut token).ok()?;
+        let token = ProcessHandle(token);
+        let mut buf = [0u64; 32];
+        let mut len = 0u32;
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buf) as u32,
+            &mut len,
+        )
+        .ok()?;
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut name = [0u16; 257];
+        let mut domain = [0u16; 257];
+        let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+        let mut kind = SID_NAME_USE::default();
+        LookupAccountSidW(
+            PCWSTR::null(),
+            user.User.Sid,
+            PWSTR(name.as_mut_ptr()),
+            &mut name_len,
+            PWSTR(domain.as_mut_ptr()),
+            &mut domain_len,
+            &mut kind,
+        )
+        .ok()?;
+        let name = crate::util::from_wide(&name);
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+/// The image name and start time of a running process, `None` when there is
+/// no such process.
+fn name_of(pid: u32) -> Option<(String, u64)> {
     let mut buf = Vec::new();
     let written = nt_query_grow(CLASS_PROCESSES, &mut buf, MAX_SNAPSHOT_BYTES)?;
     let base = buf.as_ptr() as usize;
     let mut found = None;
     for_each_process(as_bytes(&buf, written), base, |raw, name| {
         if raw.pid == pid && found.is_none() {
-            found = Some(display_name(raw.pid, name));
+            found = Some((display_name(raw.pid, name), raw.create_time));
         }
     });
     found
@@ -441,15 +495,18 @@ impl Drop for ProcessHandle {
     }
 }
 
-/// Ends the process with this id. Refuses system-critical processes and this
+/// Ends the process with this id that was started at `created` (see
+/// [`ProcessSample::created`]). Windows gives the id of an ended process to
+/// a new one: without the start time a confirmation that was left open could
+/// end a program nobody chose. Refuses system-critical processes and this
 /// program itself.
-pub fn end_task(pid: u32) -> Result<(), String> {
+pub fn end_task(pid: u32, created: u64) -> Result<(), String> {
     // SAFETY: no arguments, cannot fail.
     let own_pid = unsafe { GetCurrentProcessId() };
     if let Some(reason) = refusal_reason(pid, "", own_pid) {
         return Err(reason);
     }
-    let Some(name) = name_of(pid) else {
+    let Some((name, _)) = name_of(pid).filter(|(_, started)| *started == created) else {
         return Err(format!(
             "There is no process with the id {pid} any more. It has probably ended already."
         ));
@@ -711,11 +768,11 @@ mod tests {
 
     #[test]
     fn end_task_refuses_protected_targets() {
-        assert!(end_task(0).is_err());
-        assert!(end_task(4).is_err());
-        assert!(end_task(std::process::id()).is_err());
+        assert!(end_task(0, 0).is_err());
+        assert!(end_task(4, 0).is_err());
+        assert!(end_task(std::process::id(), 0).is_err());
         // An id that cannot exist (process ids are multiples of four).
-        let gone = end_task(0xFFFF_FFF3).expect_err("no such process");
+        let gone = end_task(0xFFFF_FFF3, 0).expect_err("no such process");
         assert!(gone.contains("no process"), "{gone}");
 
         // A real critical process, found by name: must be refused before any
@@ -726,11 +783,11 @@ mod tests {
         let mut critical_pid = None;
         for_each_process(as_bytes(&buf, written), base, |raw, name| {
             if utf16le_eq_ascii(name, "csrss.exe") {
-                critical_pid = Some(raw.pid);
+                critical_pid = Some((raw.pid, raw.create_time));
             }
         });
-        if let Some(pid) = critical_pid {
-            let reason = end_task(pid).expect_err("critical process must be refused");
+        if let Some((pid, created)) = critical_pid {
+            let reason = end_task(pid, created).expect_err("critical process must be refused");
             assert!(reason.contains("needs to keep running"), "{reason}");
         }
         println!(
@@ -757,7 +814,17 @@ mod tests {
             println!("process: could not start the helper child, skipping");
             return;
         };
-        let result = end_task(child.id());
+        let (_, created) = name_of(child.id()).expect("the child runs");
+        // The same id with another start time is another program: hands off.
+        let other = end_task(child.id(), created + 1);
+        assert!(other.is_err());
+        assert!(matches!(child.try_wait(), Ok(None)), "still running");
+        // It runs under the same account as this test.
+        let user = user_of(child.id(), created);
+        let own = std::env::var("USERNAME").unwrap_or_default();
+        let same = user.is_some_and(|u| u.eq_ignore_ascii_case(&own));
+        assert_eq!(user_of(child.id(), created + 1), None);
+        let result = end_task(child.id(), created);
         let mut ended = false;
         for _ in 0..100 {
             if matches!(child.try_wait(), Ok(Some(_))) {
@@ -772,6 +839,7 @@ mod tests {
         }
         assert!(result.is_ok(), "end_task failed: {result:?}");
         assert!(ended, "the child was still running after end_task");
+        assert!(same, "the account of the child was not found");
         println!("process: child ended: yes");
     }
 

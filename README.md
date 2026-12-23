@@ -21,7 +21,7 @@ Processor, memory, graphics, drives and their health, battery, network, displays
   <img alt="Pages" src="https://img.shields.io/badge/pages-13-EC4899?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-181%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-189%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -202,7 +202,7 @@ cargo test
 | Command | What it does |
 |---|---|
 | `PulseForge.exe --demo` | Invented hardware and readings |
-| `PulseForge.exe --tray` | Start in the tray |
+| `PulseForge.exe --tray` | Start in the tray (unless "Start in the notification area" is off in Settings) |
 | `PulseForge.exe --report out.html` | Write a system report without the window |
 | `PulseForge.exe --selftest` | Run every reading once and say which worked |
 | `PulseForge.exe --new-instance` | Open a second copy on purpose |

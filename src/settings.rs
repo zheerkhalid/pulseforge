@@ -150,21 +150,34 @@ impl Settings {
         alerts::normalize(&mut self.alerts);
     }
 
+    /// The settings, else their last good copy, else the defaults.
     pub fn load_from(path: &Path) -> Settings {
-        let mut s: Settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let mut s: Settings = match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => crate::store::load(dir, &name.to_string_lossy()),
+            _ => Settings::default(),
+        };
         s.sanitize();
         s
     }
 
+    /// Like [`Settings::load_from`], for the start of the program: keeps a
+    /// copy of a good file and puts a damaged one aside. The second value
+    /// tells the user about it.
+    pub fn load_checked(path: &Path) -> (Settings, Option<String>) {
+        let (mut s, note): (Settings, _) = match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => {
+                crate::store::load_checked(dir, &name.to_string_lossy(), "The settings")
+            }
+            _ => Default::default(),
+        };
+        s.sanitize();
+        (s, note)
+    }
+
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| format!("Could not save settings: {e}"))
+        crate::store::save_path(path, json.as_bytes())
+            .map_err(|e| format!("Could not save settings: {e}"))
     }
 
     pub fn path() -> PathBuf {
@@ -244,6 +257,14 @@ mod tests {
         // Broken files fall back entirely.
         std::fs::write(&path, "{{{").unwrap();
         assert_eq!(Settings::load_from(&path), Settings::default());
+        // Unless there is a good copy from an earlier start.
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_checked(&path), (s.clone(), None));
+        std::fs::write(&path, "{\"theme\":").unwrap();
+        let (loaded, note) = Settings::load_checked(&path);
+        assert_eq!(loaded, s);
+        assert!(note.unwrap().contains("settings.damaged.json"));
+        assert!(dir.join("settings.damaged.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

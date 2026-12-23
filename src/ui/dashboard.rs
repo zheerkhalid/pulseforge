@@ -348,7 +348,7 @@ impl App {
                 icon: Icon::BATTERY,
                 color: p_series.battery,
                 title: "Battery".into(),
-                value: util::fmt_pct(b.percent),
+                value: b.charge_text(),
                 corner: b.state.label().into(),
                 corner_color: None,
                 lines: vec![

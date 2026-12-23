@@ -4,6 +4,24 @@ All notable changes to PulseForge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the version numbers follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-23
+
+### Fixed
+
+- **"Start in the notification area" can be switched off.** The switch in Settings did nothing: PulseForge always started hidden with Windows.
+- **End task ends only the process you picked.** Windows gives the number of an ended process to a new one. If that happened while the question was open, the new program would have been ended. PulseForge now checks that it is still the same process.
+- **Laptops with two batteries.** Only the first battery was read, so the charge was wrong and "Battery is low" could appear while the second one was full. The batteries are now added up, and the Battery page lists each of them.
+- A battery that does not report its charge was shown as 0 % and set off the low battery alert.
+- Damaged settings and alert history files were silently replaced by empty ones. They are now kept as `settings.damaged.json` and `alert-history.damaged.json`, the last good copy is used, and PulseForge tells you.
+- The CSV log went on writing into nothing after its file was deleted or its drive was unplugged. The file is now started again.
+- An alert was raised a second time when a drive or sensor missed a single reading, and an alert with a limit at the very end of the scale never cleared.
+- The user a process runs as was always empty in the details on the Processes page.
+- Reports with hidden names could still contain your name in another spelling, such as ANNA for Anna.
+
+### Added
+
+- The `PULSEFORGE_DATA` environment variable names another folder for the settings, alert history and logs.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed

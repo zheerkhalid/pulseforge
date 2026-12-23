@@ -39,7 +39,8 @@ const MAX_MWH: u32 = 1_000_000;
 const MAX_MV: u32 = 100_000;
 /// Estimates longer than this are noise from a near-zero rate.
 const MAX_SECONDS: f64 = 14.0 * 86_400.0;
-/// How long a failed search for the battery device is remembered.
+/// How long the result of a search for battery devices is used. A second
+/// battery that is put in shows up after this time.
 const RETRY_S: f64 = 60.0;
 
 /// The numbers the battery driver hands out, before interpretation.
@@ -180,6 +181,7 @@ pub fn interpret(raw: &RawBattery) -> BatteryInfo {
     let mut info = BatteryInfo {
         chemistry: chemistry_name(&raw.chemistry),
         percent: pct.unwrap_or(0.0),
+        charge_unknown: pct.is_none(),
         state,
         ac_online: raw
             .ac_online
@@ -233,13 +235,14 @@ pub fn manufacture_date(buf: &[u8]) -> String {
 
 #[derive(Default)]
 struct Cache {
-    path: Option<String>,
-    missing_since: Option<Instant>,
+    /// Every battery found by the last search.
+    paths: Vec<String>,
+    searched: Option<Instant>,
 }
 
 static CACHE: Mutex<Cache> = Mutex::new(Cache {
-    path: None,
-    missing_since: None,
+    paths: Vec::new(),
+    searched: None,
 });
 
 /// Device interface paths of every battery that is present.
@@ -416,6 +419,7 @@ fn from_system(system: &SYSTEM_POWER_STATUS) -> BatteryInfo {
     };
     BatteryInfo {
         percent: percent.unwrap_or(0.0),
+        charge_unknown: percent.is_none(),
         state,
         ac_online: ac,
         seconds_left: (state == BatteryState::Discharging
@@ -426,8 +430,78 @@ fn from_system(system: &SYSTEM_POWER_STATUS) -> BatteryInfo {
     }
 }
 
-/// The (first) battery, or `None` on machines without one. Cheap enough to
-/// call every few seconds.
+/// Several batteries as the one supply they are: capacities and rates added
+/// up, the charge as Windows shows it for all of them together.
+pub fn combine(mut list: Vec<BatteryInfo>, system_percent: Option<u8>) -> Option<BatteryInfo> {
+    if list.len() < 2 {
+        return list.pop();
+    }
+    // A sum is only worth showing when every battery took part in it.
+    let sum = |get: fn(&BatteryInfo) -> Option<u32>| {
+        list.iter()
+            .map(get)
+            .try_fold(0u32, |a, v| v.map(|v| a.saturating_add(v)))
+    };
+    let design = sum(|b| b.design_mwh);
+    let full = sum(|b| b.full_mwh);
+    let remaining = sum(|b| b.remaining_mwh);
+    // An idle battery may not state a rate: it adds nothing.
+    let rate = list
+        .iter()
+        .filter_map(|b| b.rate_mw)
+        .reduce(|a, b| a.saturating_add(b));
+    let has = |state| list.iter().any(|b| b.state == state);
+    let state = if has(BatteryState::Discharging) {
+        BatteryState::Discharging
+    } else if has(BatteryState::Charging) {
+        BatteryState::Charging
+    } else if list.iter().all(|b| b.state == BatteryState::Full) {
+        BatteryState::Full
+    } else if has(BatteryState::Unknown) {
+        BatteryState::Unknown
+    } else {
+        BatteryState::Idle
+    };
+    let pct = percent(remaining, full).or(system_percent.filter(|&p| p <= 100).map(f32::from));
+    let mut extra = Vec::new();
+    for (i, b) in list.iter().enumerate() {
+        let mut parts = vec![b.charge_text(), b.state.label().to_string()];
+        parts.extend(b.wear_pct.map(|w| format!("{w:.0}% wear")));
+        parts.extend(b.cycle_count.map(|c| format!("{c} cycles")));
+        extra.push((format!("Battery {}", i + 1), parts.join(", ")));
+        extra.extend(b.extra.iter().cloned());
+    }
+    let seconds = seconds_left(state, remaining, full, rate)
+        .or_else(|| list.iter().filter_map(|b| b.seconds_left).max());
+    let first = list.swap_remove(0);
+    Some(BatteryInfo {
+        name: format!("{} batteries", list.len() + 1),
+        design_mwh: design,
+        full_mwh: full,
+        remaining_mwh: remaining,
+        percent: pct.unwrap_or(0.0),
+        charge_unknown: pct.is_none(),
+        state,
+        rate_mw: rate,
+        // These belong to one battery each; the lines above list them.
+        voltage_mv: None,
+        cycle_count: None,
+        serial: String::new(),
+        manufacture_date: String::new(),
+        temperature_c: list
+            .iter()
+            .chain([&first])
+            .filter_map(|b| b.temperature_c)
+            .reduce(f32::max),
+        wear_pct: wear(design, full),
+        seconds_left: seconds,
+        extra,
+        ..first
+    })
+}
+
+/// The battery (several are added up), or `None` on machines without one.
+/// Cheap enough to call every few seconds.
 pub fn read() -> Option<BatteryInfo> {
     let system = system_status()?;
     // 128: "no system battery". The cheap exit for desktops.
@@ -435,24 +509,31 @@ pub fn read() -> Option<BatteryInfo> {
         return None;
     }
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(path) = cache.path.clone() {
-        if let Some(info) = read_device(&path, &system) {
-            return Some(info);
-        }
-        cache.path = None;
-    }
+    let read_all = |paths: &[String]| -> Vec<BatteryInfo> {
+        paths
+            .iter()
+            .filter_map(|path| read_device(path, &system))
+            .collect()
+    };
     let searched_recently = cache
-        .missing_since
+        .searched
         .is_some_and(|at| at.elapsed().as_secs_f64() < RETRY_S);
-    if !searched_recently {
-        for path in battery_paths() {
-            if let Some(info) = read_device(&path, &system) {
-                cache.path = Some(path);
-                cache.missing_since = None;
-                return Some(info);
-            }
+    let mut found = read_all(&cache.paths);
+    // Search again now and then, and at once when a battery went away.
+    if !searched_recently || found.len() < cache.paths.len() {
+        cache.paths = battery_paths();
+        found = read_all(&cache.paths);
+        // An empty bay is a battery device without a battery.
+        if found.len() < cache.paths.len() {
+            cache
+                .paths
+                .retain(|path| read_device(path, &system).is_some());
         }
-        cache.missing_since = Some(Instant::now());
+        cache.searched = Some(Instant::now());
+    }
+    if !found.is_empty() {
+        let percent = (system.BatteryLifePercent <= 100).then_some(system.BatteryLifePercent);
+        return combine(found, percent);
     }
     // Windows says there is a battery, but no battery device answered.
     (system.BatteryFlag != 255 && system.BatteryLifePercent <= 100).then(|| from_system(&system))
@@ -557,6 +638,8 @@ mod tests {
         assert_eq!(b.wear_pct, None);
         assert_eq!(b.seconds_left, None);
         assert_eq!(b.percent, 0.0);
+        assert!(b.charge_unknown);
+        assert_eq!(b.charge_text(), "Unknown");
         assert_eq!(b.state, BatteryState::Unknown);
         assert_eq!(b.chemistry, "");
         // Unknown capacities fall back to the percentage Windows shows.
@@ -632,6 +715,44 @@ mod tests {
         );
         assert_eq!(percent(Some(5), Some(0)), None);
         assert_eq!(wear(Some(0), Some(5)), None);
+    }
+
+    #[test]
+    fn two_batteries_are_one_supply() {
+        // The first is empty, the second takes over: not "2 % left".
+        let first = interpret(&RawBattery {
+            power_state: 0,
+            remaining: 1_080,
+            rate: 0,
+            ac_online: Some(false),
+            ..raw()
+        });
+        let second = interpret(&RawBattery {
+            remaining: 48_600,
+            ..raw()
+        });
+        let b = combine(vec![first.clone(), second.clone()], Some(46)).unwrap();
+        assert_eq!(b.name, "2 batteries");
+        assert_eq!(b.full_mwh, Some(108_000));
+        assert_eq!(b.remaining_mwh, Some(49_680));
+        assert!((b.percent - 46.0).abs() < 0.1);
+        assert!(!b.charge_unknown);
+        assert_eq!(b.state, BatteryState::Discharging);
+        assert_eq!(b.rate_mw, Some(-9_000));
+        assert_eq!(b.seconds_left, Some(19_872));
+        assert_eq!(b.extra[0].0, "Battery 1");
+        assert!(b.extra[0].1.starts_with("2%"));
+        assert!(b.extra[1].1.starts_with("90%"));
+        // One unknown capacity: no half sums, the charge Windows shows.
+        let odd = BatteryInfo {
+            full_mwh: None,
+            ..second.clone()
+        };
+        let b = combine(vec![first, odd], Some(46)).unwrap();
+        assert_eq!(b.full_mwh, None);
+        assert_eq!(b.percent, 46.0);
+        assert_eq!(combine(vec![second.clone()], None), Some(second));
+        assert_eq!(combine(Vec::new(), Some(50)), None);
     }
 
     #[test]

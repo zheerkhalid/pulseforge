@@ -263,9 +263,17 @@ fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {
     }
 }
 
+/// Whether a start with `--tray` stays out of sight.
+fn starts_hidden(demo: bool, settings: &Settings) -> bool {
+    demo || settings.start_minimized
+}
+
 /// Starts the window.
-pub fn run(options: Options, icon: egui::IconData) -> eframe::Result<()> {
+pub fn run(mut options: Options, icon: egui::IconData) -> eframe::Result<()> {
     sys::set_demo(options.demo);
+    // "Start in the notification area" can be switched off in Settings; the
+    // entry for the start with Windows is the same either way.
+    options.start_hidden = options.start_hidden && starts_hidden(options.demo, &Settings::load());
     let hidden = options.start_hidden && options.screenshot.is_none() && !options.demo;
     // The window opens at the size it was closed with (never for screenshots
     // and the demo, which have their own fixed size).
@@ -300,10 +308,10 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, options: Options, icon: egui::IconData) -> Self {
         let ctx = &cc.egui_ctx;
         theme::install(ctx);
-        let mut settings = if options.demo {
-            Settings::default()
+        let (mut settings, note) = if options.demo {
+            Default::default()
         } else {
-            Settings::load()
+            Settings::load_checked(&Settings::path())
         };
         if options.light {
             settings.theme = crate::settings::ThemeChoice::Light;
@@ -379,6 +387,15 @@ impl App {
             st: PageState::default(),
         };
         app.st.screenshot = options.screenshot.is_some();
+        let history_note = app
+            .monitor
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut s| s.notice.take());
+        for text in note.into_iter().chain(history_note) {
+            app.toast(text, true);
+        }
         if options.demo {
             // The invented machine has a past: what the alert rules would have
             // reported over its last hours.
@@ -1199,6 +1216,14 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_in_the_tray_can_be_switched_off() {
+        let mut s = Settings::default();
+        assert!(starts_hidden(false, &s));
+        s.start_minimized = false;
+        assert!(!starts_hidden(false, &s));
+    }
 
     #[test]
     fn every_page_is_remembered_by_its_name() {
